@@ -1,2 +1,4 @@
 # v2: 8 MB flash
-# camera.fragment already describes these kernels: nothing to add.
+# stock modules: 8189fs (Wi-Fi), icplus (y21ga Ethernet PHY)
+CONFIG_RTL8189FS=m
+CONFIG_ICPLUS_PHY=m

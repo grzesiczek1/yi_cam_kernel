@@ -46,3 +46,9 @@ CONFIG_MOST=y
 # CONFIG_KEYS is not set
 # CONFIG_DNS_RESOLVER is not set
 CONFIG_MTD_SPI_NOR_XM25QH256B_4K=y
+# stock modules: 8188fu (Wi-Fi), evdev, sensor_power
+CONFIG_RTL8188FU=m
+CONFIG_INPUT_EVDEV=m
+CONFIG_SENSOR_POWER=m
+# BUG() with file/line ("kernel BUG at" in the stock Images): inline BUG instruction as in the stock modules
+CONFIG_DEBUG_BUGVERBOSE=y

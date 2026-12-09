@@ -1,7 +1,5 @@
-sun8iw19-codec: DAP controls and ADC settle delay of the Yi stock kernels
+sun8iw19-codec: DAP controls and ADC settle delay
 
-Rebuilt from the disassembly of the stock kernels (h52ga #18, y211ga #395,
-y291ga #13): the vendor changed sound/soc/sunxi/sun8iw19-codec.c as follows.
 - capture DAPM event: after EN_AD, print "-----> wait adc hw ready" and
   wait 40 ms more before capturing.
 - new ALSA controls "DACDRC", "ADCDRC", "DACHPF", "ADCHPF" (enum Off/On),

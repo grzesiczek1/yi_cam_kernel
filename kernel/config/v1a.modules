@@ -1,0 +1,25 @@
+# Stock modules rebuilt for v1a (y20ga, y25ga, y30qa): <name on the camera> [<built .ko>]
+# Wi-Fi (8189fs) built by scripts/wifi.sh
+# Not rebuildable (no source): cpld_periph (other version than patch 0013), cpld_periph_test; ssp_ms41909 (older version than patch 0012)
+# pid_list built from patch 0011
+evdev.ko
+gc2053_mipi.ko
+hmac.ko
+md4.ko
+regmap-mmio.ko
+sc2232_mipi.ko
+sensor_power.ko
+snd-soc.ko snd-soc-sunxi.ko
+snd-soc-daudio.ko snd-soc-sunxi-daudio.ko
+sound-codec.ko sun8iw19-codec.ko
+sound-sndcodec.ko sun8iw19-sndcodec.ko
+sound-snddaudio.ko sun8iw19-snddaudio.ko
+sp2305_mipi.ko
+sunxi_gmac.ko
+videobuf2-core.ko
+videobuf2-dma-contig.ko
+videobuf2-memops.ko
+videobuf2-v4l2.ko
+vin_io.ko
+vin_v4l2.ko
+pid_list.ko

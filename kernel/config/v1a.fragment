@@ -21,3 +21,10 @@ CONFIG_MII=m
 # CONFIG_HID is not set
 # CONFIG_KEYS is not set
 # CONFIG_DNS_RESOLVER is not set
+# stock modules: 8189fs (Wi-Fi), evdev, md4, sensor_power
+CONFIG_RTL8189FS=m
+CONFIG_INPUT_EVDEV=m
+CONFIG_CRYPTO_MD4=m
+CONFIG_SENSOR_POWER=m
+# BUG() with file/line ("kernel BUG at" in the stock Images): inline BUG instruction as in the stock modules
+CONFIG_DEBUG_BUGVERBOSE=y

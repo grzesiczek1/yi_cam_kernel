@@ -54,5 +54,8 @@ if [ ! -d "$TOOLCHAIN" ]; then
 fi
 "${CROSS_COMPILE}gcc" --version | head -1
 
+# Wi-Fi driver sources (8189fs, AltoBeam), pinned commits in wifi.sh
+bash "$PROJ/wifi.sh" fetch || echo "WARNING: Wi-Fi sources not downloaded: build with WIFI=no bash build.sh <model>"
+
 echo
 echo "Ready. Build: bash $PROJ/build.sh <model>   (output in $KPROJ/out/<variant>/)"

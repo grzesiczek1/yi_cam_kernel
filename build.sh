@@ -8,11 +8,14 @@
 #   debug: adds config/debug.fragment.
 # Config: sun8iw19p1smp_defconfig + config/camera.fragment + config/<variant>.fragment
 # (+ debug.fragment), saved to config/<variant>.config. Build tree $WORK/build-<variant>[-debug],
-# results in out/<variant>[-debug]/ (uImage, zImage, Image, System.map, .ko, kernel_<model>).
+# results in out/<variant>[-debug]/ (uImage, zImage, Image, System.map, .ko, kernel_<model>);
+# out/<variant>/modules/: the stock modules listed in config/<variant>.modules, named as on the camera,
+# plus the Wi-Fi modules built by wifi.sh from public sources (WIFI=no build.sh ... skips them).
 set -eo pipefail
 . "$(dirname "$0")/env.sh"
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
 MODEL=${1:-}
 case "$MODEL" in
     h52ga|y21ga|y211ga|y291ga|v2) VAR=v2 ;;
@@ -20,11 +23,21 @@ case "$MODEL" in
     y501gc|v1b)                   VAR=v1b ;;
     *) usage ;;
 esac
-case "$MODEL" in v*) MODEL= ;; esac
+case "$MODEL" in
+    v*) MODEL= ;;
+esac
+
 STEP=${2:-all}
-case "$STEP" in config|kernel|all) ;; *) usage ;; esac
+case "$STEP" in
+    config|kernel|all) ;;
+    *) usage ;;
+esac
+
 DEBUG=${3:-}
-case "$DEBUG" in ""|debug) ;; *) usage ;; esac
+case "$DEBUG" in
+    ""|debug) ;;
+    *) usage ;;
+esac
 
 NAME=$VAR${DEBUG:+-$DEBUG}
 KOUT="$WORK/build-$NAME"
@@ -74,5 +87,18 @@ if [ "$STEP" = kernel ] || [ "$STEP" = all ]; then
     find "$KOUT" -name '*.ko' -exec cp {} "$OUT/" \;
     # SD update file: U-Boot writes /kernel_<model> from the SD root to mtd1
     [ -z "$MODEL" ] || cp "$OUT/uImage" "$OUT/kernel_$MODEL"
+    # stock modules with the names used on the camera (config/<variant>.modules: name [built .ko
+    # [models]]; a line with models applies only to those models, the first matching line wins)
+    mkdir -p "$OUT/modules"
+    grep -v '^#' "$KPROJ/config/$VAR.modules" | while read -r name src models; do
+        [ -n "$name" ] || continue
+        [ ! -e "$OUT/modules/$name" ] || continue
+        [ -z "$models" ] || case " $models " in *" ${MODEL:--} "*) ;; *) continue ;; esac
+        f=$(find "$KOUT" -name "${src:-$name}" -print -quit)
+        if [ -n "$f" ]; then cp "$f" "$OUT/modules/$name"; else echo "WARNING: module not built -> ${src:-$name}"; fi
+    done
+    # Wi-Fi modules from public sources (8189fs, atbm603x_wifi_usb): WIFI=no skips them
+    [ "${WIFI:-}" = no ] || bash "$(dirname "$0")/wifi.sh" "$NAME"
     ls -la "$OUT" | grep -e uImage -e System -e kernel_
+    echo "stock modules: $(ls "$OUT/modules" | wc -l) in $OUT/modules/"
 fi

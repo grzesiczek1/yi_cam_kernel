@@ -1,0 +1,24 @@
+# Stock modules rebuilt for v2 (h52ga, y21ga, y211ga, y291ga): <name on the camera> [<built .ko>]
+# A line with models after the built .ko applies only to them (first match wins)
+# Wi-Fi (8189fs, atbm603x_wifi_usb) built by scripts/wifi.sh
+# Not rebuildable (no source): cpld_periph and ssp_ms41909 of the h52ga (other versions)
+# Built from the patches: pid_list (0011); ssp_ms41909 (0012) of the y21ga/y211ga/y291ga; cpld_periph (0013):
+# cpld_periph.ko for the y291ga, cpld_periph_y21ga.ko for the y21ga/y211ga (white LED on another GPIO)
+# cam_sensor: gc2053_mipi_y291ga (patch 0010) on the y291ga, sp2305_mipi (patches 0006/0007) on the y21ga,
+# sp2305_mipi_y211ga (patch 0014: frame length, black level tables) on the y211ga, gc2053_mipi on the h52ga
+cam_sensor.ko gc2053_mipi_y291ga.ko y291ga
+cam_sensor.ko sp2305_mipi.ko y21ga
+cam_sensor.ko sp2305_mipi_y211ga.ko y211ga
+cam_sensor.ko gc2053_mipi.ko h52ga
+icplus.ko
+sunxi_gpadc.ko
+videobuf2-core.ko
+videobuf2-dma-contig.ko
+videobuf2-memops.ko
+videobuf2-v4l2.ko
+vin_io.ko
+vin_v4l2.ko
+pid_list.ko
+ssp_ms41909.ko ssp_ms41909.ko y21ga y211ga y291ga
+cpld_periph.ko cpld_periph.ko y291ga
+cpld_periph.ko cpld_periph_y21ga.ko y21ga y211ga

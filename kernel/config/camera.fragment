@@ -154,3 +154,7 @@ CONFIG_CFG80211_WEXT=y
 # CONFIG_XZ_DEC_ARM is not set
 # CONFIG_XZ_DEC_ARMTHUMB is not set
 # CONFIG_XZ_DEC_SPARC is not set
+# vin_io and videobuf2-dma-contig of all the stock kernels use the IOMMU (ION system heap, dma_map_sg)
+CONFIG_VIN_IOMMU=y
+# CONFIG_CSI_CCI is not set
+CONFIG_ENABLE_SENSOR_FLIP_OPTION=y

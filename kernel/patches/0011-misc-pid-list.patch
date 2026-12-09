@@ -1,0 +1,117 @@
+pid_list: /dev/pid_list, tells whether a process with a given name is running
+
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -78,3 +78,4 @@
+ 
+ obj-$(CONFIG_SUNXI_RFKILL)      += sunxi-rf/
+ obj-y				+= leds/
++obj-m				+= pid_list.o
+diff --git a/drivers/misc/pid_list.c b/drivers/misc/pid_list.c
+new file mode 100644
+index 000000000..2b95e40c2
+--- /dev/null
++++ b/drivers/misc/pid_list.c
+@@ -0,0 +1,102 @@
++/*
++ * pid_list: tells user space whether a process with a given name is running.
++ *
++ * "PID list foreach" module of the Yi cameras. /dev/pid_list is a misc
++ * device; ioctl with type 'p' and number 1 takes a 64-byte process name (the
++ * comm of the task) and returns 1 if a process with exactly that name exists,
++ * 0 if not. It is used by the Yi applications (cloud, p2p_tnp, watch_process)
++ * to check their processes.
++ */
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#define PID_LIST_MAGIC		'p'
++#define PID_LIST_FIND		1	/* _IOC_NR of the "is it running" command */
++#define PID_LIST_NAME_LEN	64
++
++/* build date and time printed at init, those of the y291ga module (__DATE__/__TIME__ are not allowed in the kernel) */
++#define PID_LIST_DATE		"Jun  9 2022"
++#define PID_LIST_TIME		"13:35:24"
++
++static int pid_list_release(struct inode *inode, struct file *filp)
++{
++	return 0;
++}
++
++static long pid_list_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	char name[PID_LIST_NAME_LEN];
++	struct task_struct *p;
++	size_t len;
++
++	if (_IOC_TYPE(cmd) != PID_LIST_MAGIC) {
++		printk("KERNEL: cmd is invalid.\n");
++		printk("KERNEL: cmd - %d\n", cmd);
++		return -1;
++	}
++
++	switch (_IOC_NR(cmd)) {
++	case PID_LIST_FIND:
++		if (copy_from_user(name, (void __user *)arg, sizeof(name))) {
++			printk("copy args from user failed!\n");
++			return -EFAULT;
++		}
++		/* no RCU/tasklist lock, name not forced to be terminated */
++		for_each_process(p) {
++			len = strlen(p->comm);
++			if (len == strlen(name) && !strncmp(p->comm, name, len))
++				return 1;
++		}
++		return 0;
++	default:
++		return -1;
++	}
++}
++
++static int pid_list_open(struct inode *inode, struct file *filp)
++{
++	return 0;
++}
++
++static struct file_operations pid_list_fops = {
++	.owner		= THIS_MODULE,
++	.unlocked_ioctl	= pid_list_ioctl,
++	.open		= pid_list_open,
++	.release	= pid_list_release,
++};
++
++static struct miscdevice pid_list_misc = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "pid_list",
++	.fops	= &pid_list_fops,
++};
++
++static int __init pid_list_init(void)
++{
++	int ret;
++
++	ret = misc_register(&pid_list_misc);
++	if (ret) {
++		printk("\n[PID_LIST] pid_list_init fail, [ misc_register fail ] \n");
++		return -EFAULT;
++	}
++	printk("\n[PID_LIST] pid_list_init ok, [ ver=%s, %s ] \n", PID_LIST_DATE, PID_LIST_TIME);
++	return ret;
++}
++
++static void __exit pid_list_exit(void)
++{
++	misc_deregister(&pid_list_misc);
++	printk("\n[PID_LIST] pid_list_exit ok \n");
++}
++
++module_init(pid_list_init);
++module_exit(pid_list_exit);
++
++MODULE_DESCRIPTION("PID list foreach");
++MODULE_LICENSE("GPL");

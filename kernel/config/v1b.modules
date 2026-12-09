@@ -1,0 +1,23 @@
+# Stock modules rebuilt for v1b (y501gc): <name on the camera> [<built .ko>]
+# Wi-Fi (8188fu) built in the kernel tree (patch 0006)
+# Not rebuildable (no source): cpld_periph (other version than patch 0013)
+# pid_list built from patch 0011
+8188fu.ko
+evdev.ko
+gc2053_mipi.ko
+regmap-mmio.ko
+sc2232_mipi.ko
+sensor_power.ko
+snd-soc.ko snd-soc-sunxi.ko
+snd-soc-daudio.ko snd-soc-sunxi-daudio.ko
+sound-codec.ko sun8iw19-codec.ko
+sound-sndcodec.ko sun8iw19-sndcodec.ko
+sound-snddaudio.ko sun8iw19-snddaudio.ko
+sp2305_mipi.ko
+videobuf2-core.ko
+videobuf2-dma-contig.ko
+videobuf2-memops.ko
+videobuf2-v4l2.ko
+vin_io.ko
+vin_v4l2.ko
+pid_list.ko

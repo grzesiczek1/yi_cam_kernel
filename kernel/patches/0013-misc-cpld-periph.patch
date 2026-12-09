@@ -1,0 +1,647 @@
+cpld_periph: /dev/cpld_periph, LEDs, IR-cut filter, IR LED, speaker, Wi-Fi power; cpld_periph.ko (y291ga) and cpld_periph_y21ga.ko (y21ga, y211ga: white LED on GPIO 255)
+
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -10,6 +10,7 @@
+ obj-$(CONFIG_ATMEL_SSC)		+= atmel-ssc.o
+ obj-$(CONFIG_ATMEL_TCLIB)	+= atmel_tclib.o
+ obj-$(CONFIG_DUMMY_IRQ)		+= dummy-irq.o
++obj-m				+= cpld_periph.o cpld_periph_y21ga.o
+ obj-$(CONFIG_ICS932S401)	+= ics932s401.o
+ obj-$(CONFIG_LKDTM)		+= lkdtm.o
+ obj-$(CONFIG_TIFM_CORE)       	+= tifm_core.o
+diff --git a/drivers/misc/cpld_periph.c b/drivers/misc/cpld_periph.c
+new file mode 100644
+index 000000000..329031cf4
+--- /dev/null
++++ b/drivers/misc/cpld_periph.c
+@@ -0,0 +1,614 @@
++/*
++ * cpld_periph: peripherals of the Yi cameras (LEDs, IR-cut filter, IR LED,
++ * speaker amplifier, Wi-Fi power, reset button).
++ *
++ * There is no CPLD: everything is on SoC GPIOs and on PWM 8.
++ *
++ * /dev/cpld_periph (misc device), ioctl type 'p' (0x70); arg is a user pointer
++ * where noted, the return value is the result:
++ *    1  blue LED on            2  blue LED off
++ *    3  blue LED slow blink    4  blue LED slower blink
++ *    7  blue LED blinks *arg times
++ *    9  orange LED on         10  orange LED off
++ *   11  orange LED slow blink 12  orange LED slower blink
++ *   13  orange LED blinks *arg times
++ *   14  reset button level (0 = pressed)
++ *   16  speaker amplifier on  17  speaker amplifier off   18  its level
++ *   19  IR LED brightness from *arg (0..100, PWM duty in %)
++ *   20  writes 0 to *arg
++ *   21  IR-cut pulse one way  22  IR-cut pulse the other way
++ *   23  IR-cut lines: 0 none, 1 cathode, 2 anode, 3 both high
++ *   24  Wi-Fi power on        25  Wi-Fi power off         26  its level
++ *   27  both LEDs off (kept off by the blink timer)
++ *   28  LEDs back to their mode
++ *   31  caller pid from *arg (printed only)
++ *   33  white LED on          34  white LED off
++ *   36/37  GPIO 255 high/low, 38 starts a second timer
++ * Other numbers return -1.
++ *
++ * Module parameter hw: the hardware string of the camera (passed by the Yi
++ * applications). Used characters: [6] speaker enable level ('2' = active low),
++ * [7] IR LED PWM polarity ('1' = normal), [13] IR-cut direction ('1' swaps
++ * 21/22), [31] white LED level ('2' = active high). Like the other hw users
++ * it is not checked: the string must be at least 32 characters long.
++ *
++ * This is the version of the y21ga, y211ga and y291ga. The y291ga has the white
++ * LED on the blue LED line (GPIO 237), the y21ga and y211ga on GPIO 255: built
++ * as cpld_periph_y21ga.ko from cpld_periph_y21ga.c, which sets GPIO_LED_WHITE
++ * and the build date. The h52ga and the v1a cameras have other versions.
++ */
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/gpio.h>
++#include <linux/pwm.h>
++#include <linux/timer.h>
++#include <linux/jiffies.h>
++#include <linux/delay.h>
++#include <linux/uaccess.h>
++
++#define CPLD_MAGIC		'p'
++
++/* SoC GPIOs */
++#define GPIO_RESET_BTN		144	/* PE16, input */
++#define GPIO_LED_ORANGE		145	/* PE17 */
++#define GPIO_WIFI_EN		198	/* PG6 */
++#define GPIO_IR_CUT_ANODE	235	/* PH11 */
++#define GPIO_IR_CUT_CATHODE	236	/* PH12 */
++#define GPIO_LED_BLUE		237	/* PH13 */
++#ifndef GPIO_LED_WHITE
++#define GPIO_LED_WHITE		237	/* y291ga: same line as the blue LED */
++#endif
++#define GPIO_SPEAKER_EN		238	/* PH14 */
++#define GPIO_255		255	/* ioctl 36/37 */
++
++#define PWM_IR_LED		8
++#define PWM_PERIOD_NS		1000
++
++/* LED modes */
++#define LED_OFF			0
++#define LED_ON			1
++#define LED_BLINK		2	/* toggles every 8 ticks */
++#define LED_BLINK_SLOW		3	/* toggles every 32 ticks */
++#define LED_BLINK_COUNT		4	/* toggles every 32 ticks, a given number of times */
++
++/* build date and time printed at init, those of the y291ga module (__DATE__/__TIME__ are not allowed in the kernel) */
++#ifndef CPLD_DATE
++#define CPLD_DATE		"Jun  9 2022"
++#define CPLD_TIME		"13:35:25"
++#endif
++
++static struct timer_list timer;
++static unsigned int led_blue_mode;
++static unsigned int tick;
++static int leds_off;
++static char blue_flash;
++static int blue_flash_num;
++static unsigned int led_orange_mode;
++static char orange_flash;
++static int orange_flash_num;
++struct pwm_device *pwmDev;
++static struct timer_list timer2;
++static int white_led_on;
++static unsigned int pwm_value_set;
++
++static int blue_state = 1;
++static int orange_state = 1;
++
++static int cpld_open(struct inode *inode, struct file *filp)
++{
++	return 0;
++}
++
++static void timer_close(void)
++{
++	del_timer(&timer);
++	printk("[CPLD_PERIPH] Timer closed.\n");
++}
++
++static void timer_open(void)
++{
++	timer.expires = jiffies + 1;
++	add_timer(&timer);
++	printk("[CPLD_PERIPH] Timer opened.\n");
++}
++
++static void speaker_set(int value)
++{
++	gpio_set_value(GPIO_SPEAKER_EN, value);
++}
++
++static void ir_cut_cathode_set(int value)
++{
++	gpio_set_value(GPIO_IR_CUT_CATHODE, value);
++}
++
++static void ir_cut_anode_set(int value)
++{
++	gpio_set_value(GPIO_IR_CUT_ANODE, value);
++}
++
++static void timer_handler(unsigned long data)
++{
++	switch (led_blue_mode) {
++	case LED_BLINK:
++		if ((tick & 7) == 0) {
++			blue_state = !blue_state;
++			if (!leds_off)
++				gpio_set_value(GPIO_LED_BLUE, blue_state);
++		}
++		break;
++	case LED_BLINK_SLOW:
++		if ((tick & 31) == 0) {
++			blue_state = !blue_state;
++			if (!leds_off)
++				gpio_set_value(GPIO_LED_BLUE, blue_state);
++		}
++		break;
++	case LED_BLINK_COUNT:
++		if (blue_flash == 1 && (tick & 31) == 0) {
++			if (blue_flash_num) {
++				blue_state = !blue_state;
++				gpio_set_value(GPIO_LED_BLUE, blue_state);
++				blue_flash_num--;
++			} else {
++				blue_flash = 0;
++			}
++		}
++		break;
++	}
++
++	switch (led_orange_mode) {
++	case LED_BLINK:
++		if ((tick & 7) == 0) {
++			orange_state = !orange_state;
++			if (!leds_off)
++				gpio_set_value(GPIO_LED_ORANGE, orange_state);
++		}
++		break;
++	case LED_BLINK_SLOW:
++		if ((tick & 31) == 0) {
++			orange_state = !orange_state;
++			if (!leds_off)
++				gpio_set_value(GPIO_LED_ORANGE, orange_state);
++		}
++		break;
++	case LED_BLINK_COUNT:
++		if (orange_flash == 1 && (tick & 31) == 0) {
++			if (orange_flash_num) {
++				orange_state = !orange_state;
++				gpio_set_value(GPIO_LED_ORANGE, orange_state);
++				orange_flash_num--;
++			} else {
++				orange_flash = 0;
++			}
++		}
++		break;
++	}
++
++	tick++;
++	timer.expires = jiffies + 1;
++	add_timer(&timer);
++}
++
++static int cpld_release(struct inode *inode, struct file *filp)
++{
++	return 0;
++}
++
++int cpld_pwm_free(struct pwm_device *pwm)
++{
++	if (!pwm || IS_ERR(pwm)) {
++		printk("cpld_pwm_free, handle is NULL!\n");
++		return -1;
++	}
++	pwm_free(pwm);
++	return 0;
++}
++
++int cpld_pwm_enable(struct pwm_device *pwm)
++{
++	if (IS_ERR_OR_NULL(pwm)) {
++		printk("cpld_pwm_Enable, handle is NULL!\n");
++		return -1;
++	}
++	return pwm_enable(pwm);
++}
++
++int cpld_pwm_disable(struct pwm_device *pwm)
++{
++	if (!pwm || IS_ERR(pwm)) {
++		printk("cpld_pwm_Disable, handle is NULL!\n");
++		return -1;
++	}
++	pwm_disable(pwm);
++	return 0;
++}
++
++static char *hw = "";
++static long cpld_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
++
++static struct file_operations cpld_fops = {
++	.owner		= THIS_MODULE,
++	.unlocked_ioctl	= cpld_ioctl,
++	.open		= cpld_open,
++	.release	= cpld_release,
++};
++
++static struct miscdevice cpld_misc = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "cpld_periph",
++	.fops	= &cpld_fops,
++};
++
++static void __exit cpld_exit(void)
++{
++	misc_deregister(&cpld_misc);
++	printk("\n[CPLD_PERIPH] misc_dev deregistered\n");
++	cpld_pwm_disable(pwmDev);
++	cpld_pwm_free(pwmDev);
++	gpio_set_value(GPIO_LED_ORANGE, 0);
++	del_timer(&timer);
++	gpio_free(GPIO_RESET_BTN);
++	gpio_free(GPIO_LED_BLUE);
++	gpio_free(GPIO_LED_ORANGE);
++	gpio_free(GPIO_LED_WHITE);
++	gpio_free(GPIO_IR_CUT_ANODE);
++	gpio_free(GPIO_IR_CUT_CATHODE);
++	gpio_free(GPIO_SPEAKER_EN);
++	gpio_free(GPIO_WIFI_EN);
++	printk("[CPLD_PERIPH] CPLD_PERIPH module exited.\n");
++}
++
++module_exit(cpld_exit);
++
++int cpld_pwm_config(struct pwm_device *pwm, int duty_ns, int period_ns)
++{
++	if (IS_ERR_OR_NULL(pwm)) {
++		printk("cpld_pwm_Config, handle is NULL!\n");
++		return -1;
++	}
++	return pwm_config(pwm, duty_ns, period_ns);
++}
++
++int cpld_pwm_set_polarity(struct pwm_device *pwm, enum pwm_polarity polarity)
++{
++	if (IS_ERR_OR_NULL(pwm)) {
++		printk("cpld_pwm_Set_Polarity, handle is NULL!\n");
++		return -1;
++	}
++	return pwm_set_polarity(pwm, polarity);
++}
++
++char white_led_ctl = '0';
++char audio_ctl = '0';
++char ir_led_ctl = '0';
++char ircut_direction = '0';
++static int caller_pid = -1;
++
++static long cpld_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	unsigned int value = 0;
++	long ret = 0;
++	int a, b;
++
++	if (_IOC_TYPE(cmd) != CPLD_MAGIC) {
++		printk("\n[CPLD_PERIPH] cmd is invalid.\n");
++		printk("\n[CPLD_PERIPH] cmd - %d\n", cmd);
++		return -1;
++	}
++
++	switch (_IOC_NR(cmd)) {
++	case 36:
++		del_timer(&timer2);
++		gpio_set_value(GPIO_255, 1);
++		break;
++	case 37:
++		del_timer(&timer2);
++		gpio_set_value(GPIO_255, 0);
++		break;
++	case 38:	/* timer2 is never initialized */
++		del_timer(&timer2);
++		timer2.expires = jiffies + 1;
++		add_timer(&timer2);
++		printk("[CPLD_PERIPH] Timer opened.\n");
++		break;
++	case 1:		/* blue LED on */
++		if (led_blue_mode <= LED_ON && led_orange_mode <= LED_ON)
++			timer_close();
++		led_blue_mode = LED_ON;
++		if (!leds_off)
++			gpio_set_value(GPIO_LED_BLUE, 0);
++		break;
++	case 2:		/* blue LED off */
++		if (led_blue_mode <= LED_ON && led_orange_mode <= LED_ON)
++			timer_close();
++		led_blue_mode = LED_OFF;
++		gpio_set_value(GPIO_LED_BLUE, 1);
++		break;
++	case 3:
++		timer_close();
++		timer_open();
++		led_blue_mode = LED_BLINK;
++		break;
++	case 4:
++		timer_close();
++		timer_open();
++		led_blue_mode = LED_BLINK_SLOW;
++		break;
++	case 7:
++		timer_close();
++		timer_open();
++		led_blue_mode = LED_BLINK_COUNT;
++		blue_flash_num = *(int *)arg;	/* user pointer read directly */
++		blue_flash = 1;
++		printk("\n[CPLD_PERIPH] led_blue_flash_num = %d \n", blue_flash_num);
++		blue_flash_num *= 2;
++		break;
++	case 9:		/* orange LED on */
++		if (led_blue_mode <= LED_ON && led_orange_mode <= LED_ON)
++			timer_close();
++		led_orange_mode = LED_ON;
++		if (!leds_off)
++			gpio_set_value(GPIO_LED_ORANGE, 0);
++		break;
++	case 10:	/* orange LED off */
++		if (led_blue_mode <= LED_ON && led_orange_mode <= LED_ON)
++			timer_close();
++		led_orange_mode = LED_OFF;
++		gpio_set_value(GPIO_LED_ORANGE, 1);
++		break;
++	case 11:
++		timer_close();
++		timer_open();
++		led_orange_mode = LED_BLINK;
++		break;
++	case 12:
++		timer_close();
++		timer_open();
++		led_orange_mode = LED_BLINK_SLOW;
++		break;
++	case 13:
++		timer_close();
++		timer_open();
++		led_orange_mode = LED_BLINK_COUNT;
++		orange_flash_num = *(int *)arg;
++		orange_flash = 1;
++		printk("\n[CPLD_PERIPH] led_yellow_flash_num = %d \n", orange_flash_num);
++		orange_flash_num *= 2;
++		break;
++	case 33:	/* white LED on */
++		if (white_led_on == 1)
++			break;
++		white_led_on = 1;
++		if (white_led_ctl == '2')
++			gpio_set_value(GPIO_LED_WHITE, 1);
++		else
++			gpio_set_value(GPIO_LED_WHITE, 0);
++		break;
++	case 34:	/* white LED off */
++		if (white_led_on == 0)
++			break;
++		white_led_on = 0;
++		if (white_led_ctl == '2')
++			gpio_set_value(GPIO_LED_WHITE, 0);
++		else
++			gpio_set_value(GPIO_LED_WHITE, 1);
++		break;
++	case 14:
++		ret = gpio_get_value(GPIO_RESET_BTN);
++		break;
++	case 16:
++		if (audio_ctl != '2')
++			speaker_set(1);
++		else
++			speaker_set(0);
++		break;
++	case 17:
++		if (audio_ctl != '2')
++			speaker_set(0);
++		else
++			speaker_set(1);
++		break;
++	case 18:
++		ret = gpio_get_value(GPIO_SPEAKER_EN);
++		break;
++	case 19:	/* IR LED brightness */
++		if (copy_from_user(&value, (void __user *)arg, sizeof(value))) {
++			printk(KERN_ERR "copy pwm value args from user failed!\n");
++			ret = -EFAULT;
++			break;
++		}
++		if (value > 100) {
++			printk("erro: please input value in [0, 100]");
++			ret = -EFAULT;
++			break;
++		}
++		if (value == pwm_value_set)
++			break;
++		cpld_pwm_config(pwmDev, value * 10, PWM_PERIOD_NS);
++		if (ir_led_ctl == '1')
++			ret = cpld_pwm_set_polarity(pwmDev, PWM_POLARITY_NORMAL);
++		else
++			ret = cpld_pwm_set_polarity(pwmDev, PWM_POLARITY_INVERSED);
++		cpld_pwm_enable(pwmDev);
++		pwm_value_set = value;
++		break;
++	case 20:
++		if (copy_to_user((void __user *)arg, &value, sizeof(value))) {
++			printk(KERN_ERR "copy pwm value to user args failed!\n");
++			ret = -EFAULT;
++			break;
++		}
++		break;
++	case 22:
++		if (ircut_direction == '1') {
++			ir_cut_cathode_set(1);
++			ir_cut_anode_set(0);
++		} else {
++			ir_cut_cathode_set(0);
++			ir_cut_anode_set(1);
++		}
++		msleep(200);
++		ir_cut_cathode_set(0);
++		ir_cut_anode_set(0);
++		break;
++	case 21:
++		if (ircut_direction == '1') {
++			ir_cut_cathode_set(0);
++			ir_cut_anode_set(1);
++		} else {
++			ir_cut_cathode_set(1);
++			ir_cut_anode_set(0);
++		}
++		msleep(200);
++		ir_cut_cathode_set(0);
++		ir_cut_anode_set(0);
++		break;
++	case 23:
++		a = gpio_get_value(GPIO_IR_CUT_CATHODE);
++		b = gpio_get_value(GPIO_IR_CUT_ANODE);
++		if (a == 1) {
++			if (b == 0)
++				ret = 1;
++			else if (b == 1)
++				ret = 3;
++		} else if (a == 0 && b == 1) {
++			ret = 2;
++		}
++		break;
++	case 24:
++		gpio_set_value(GPIO_WIFI_EN, 1);
++		break;
++	case 25:
++		gpio_set_value(GPIO_WIFI_EN, 0);
++		break;
++	case 26:
++		ret = gpio_get_value(GPIO_WIFI_EN);
++		break;
++	case 27:	/* LEDs off */
++		gpio_set_value(GPIO_LED_BLUE, 1);
++		gpio_set_value(GPIO_LED_ORANGE, 1);
++		leds_off = 1;
++		break;
++	case 28:	/* LEDs back to their mode */
++		if (led_blue_mode == LED_ON)
++			gpio_set_value(GPIO_LED_BLUE, 0);
++		if (led_orange_mode == LED_ON)
++			gpio_set_value(GPIO_LED_ORANGE, 0);
++		leds_off = 0;
++		break;
++	case 31:
++		if (copy_from_user(&caller_pid, (void __user *)arg, sizeof(caller_pid))) {
++			printk(KERN_ERR "copy caller_pid args from user failed!\n");
++			ret = -EFAULT;
++			break;
++		}
++		printk(KERN_INFO "caller_pid = %d \n", caller_pid);
++		break;
++	default:
++		ret = -1;
++		break;
++	}
++	return ret;
++}
++
++/* gpio_request + output direction, with their error messages */
++#define GPIO_OUT(gpio, label, value) do {						\
++	if (gpio_request(gpio, label) < 0)						\
++		printk("can't request " label " gpio[%d]\n", gpio);			\
++	if (gpio_direction_output(gpio, value) < 0)					\
++		printk("can't request output direction " label " gpio[%d]\n", gpio);	\
++} while (0)
++
++static int __init cpld_init(void)
++{
++	int ret;
++
++	white_led_ctl = hw[31];
++	ir_led_ctl = hw[7];
++	ircut_direction = hw[13];
++	if (hw[6] != '0')
++		audio_ctl = hw[6];
++	printk("\n[CPLD_PERIPH] ir_led_ctl: %c, ircut_direction: %c audio_ctl:%c \n",
++	       ir_led_ctl, ircut_direction, audio_ctl);
++
++	ret = misc_register(&cpld_misc);
++	if (ret) {
++		printk("\n[CPLD_PERIPH] cpld_init fail, [ misc_register fail ] \n");
++		return -ENOMEM;
++	}
++	printk("\n[CPLD_PERIPH] cpld_init ok, [ ver=%s, %s ] \n", CPLD_DATE, CPLD_TIME);
++
++	if (gpio_request(GPIO_RESET_BTN, "reset_btn") < 0)
++		printk("can't request reset_btn gpio[%d]\n", GPIO_RESET_BTN);
++	if (gpio_direction_input(GPIO_RESET_BTN) < 0)
++		printk("can't request input direction reset_btn gpio[%d]\n", GPIO_RESET_BTN);
++	GPIO_OUT(GPIO_LED_BLUE, "led_bule", 1);
++	GPIO_OUT(GPIO_LED_ORANGE, "led_orange", 0);
++	if (gpio_request(GPIO_LED_WHITE, "led_white") < 0)
++		printk("can't request led_white gpio[%d]\n", GPIO_LED_WHITE);
++	if (white_led_ctl != '2')
++		ret = gpio_direction_output(GPIO_LED_WHITE, 1);
++	else
++		ret = gpio_direction_output(GPIO_LED_WHITE, 0);
++	if (ret < 0)
++		printk("can't request output direction led_white gpio[%d]\n", GPIO_LED_WHITE);
++	if (gpio_request(GPIO_IR_CUT_ANODE, "ir_cut_anode") < 0)
++		printk("can't request ir-cut gpio[%d]\n", GPIO_IR_CUT_ANODE);
++	if (gpio_direction_output(GPIO_IR_CUT_ANODE, 0) < 0)
++		printk("can't request output direction ir-cut gpio[%d]\n", GPIO_IR_CUT_ANODE);
++	if (gpio_request(GPIO_IR_CUT_CATHODE, "ir_cut_cathode") < 0)
++		printk("can't request ir-cut gpio[%d]\n", GPIO_IR_CUT_CATHODE);
++	if (gpio_direction_output(GPIO_IR_CUT_CATHODE, 0) < 0)
++		printk("can't request output direction ir-cut gpio[%d]\n", GPIO_IR_CUT_CATHODE);
++	if (gpio_request(GPIO_SPEAKER_EN, "speaker_en") < 0)
++		printk("can't request speaker_en gpio[%d]\n", GPIO_SPEAKER_EN);
++	if (audio_ctl != '2')
++		ret = gpio_direction_output(GPIO_SPEAKER_EN, 0);
++	else
++		ret = gpio_direction_output(GPIO_SPEAKER_EN, 1);
++	if (ret < 0)
++		printk("can't request output direction speaker_en gpio[%d]\n", GPIO_SPEAKER_EN);
++	GPIO_OUT(GPIO_WIFI_EN, "wifi_en", 1);
++
++	pwmDev = pwm_request(PWM_IR_LED, "ir_led");
++	if (!pwmDev || IS_ERR(pwmDev)) {
++		printk("pwm_request pwm %d fail!\n", PWM_IR_LED);
++	} else {
++		ret = cpld_pwm_config(pwmDev, 0, PWM_PERIOD_NS);
++		if (ret) {
++			printk("cpld_pwm config error[%d]\n", ret);
++		} else {
++			if (ir_led_ctl == '1')
++				ret = cpld_pwm_set_polarity(pwmDev, PWM_POLARITY_NORMAL);
++			else
++				ret = cpld_pwm_set_polarity(pwmDev, PWM_POLARITY_INVERSED);
++			if (ret) {
++				printk("cpld_pwm set polarity error[%d]\n", ret);
++			} else {
++				cpld_pwm_enable(pwmDev);
++				printk("[CPLD_PERIPH] pwm init ok.\n");
++			}
++		}
++	}
++
++	init_timer(&timer);
++	timer.data = 5;
++	timer.expires = jiffies + 1;
++	timer.function = timer_handler;
++	add_timer(&timer);
++	printk("[CPLD_PERIPH] timer init ok.\n");
++	printk(KERN_INFO "timer resolution:%1u MHZ\n", 4);
++	printk("[CPLD_PERIPH] HZ = %d \n", HZ);
++	return 0;
++}
++
++module_init(cpld_init);
++
++module_param(hw, charp, 0664);
++MODULE_PARM_DESC(hw, "hw config\n");
++MODULE_DESCRIPTION("Peripheral ctrl interface");
++MODULE_VERSION("CPLD_VERSION=CPLD_PERIPH @XIAOYI");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/cpld_periph_y21ga.c b/drivers/misc/cpld_periph_y21ga.c
+new file mode 100644
+index 000000000..c5f2ae0e6
+--- /dev/null
++++ b/drivers/misc/cpld_periph_y21ga.c
+@@ -0,0 +1,9 @@
++/*
++ * cpld_periph of the y21ga and y211ga: same as cpld_periph.c with the white
++ * LED on GPIO 255 and the build date of the y21ga module.
++ */
++#define GPIO_LED_WHITE		255
++#define CPLD_DATE		"Sep 14 2022"
++#define CPLD_TIME		"14:49:26"
++
++#include "cpld_periph.c"
