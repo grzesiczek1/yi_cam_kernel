@@ -1,20 +1,22 @@
 #!/bin/bash
-# Usage: build.sh <model> [config|kernel|all] [debug]      (default step: all)
+# Usage: build.sh <model> [config|kernel|all] [debug] [ipv6]      (default step: all)
 #   model -> variant (stock kernel family whose ABI the build follows):
 #     v2  : h52ga y21ga y211ga y291ga   (8 MB flash)
 #     v1a : y20ga y25ga y30qa           (16 MB flash)
 #     v1b : y501gc                      (32 MB flash)
 #   the variant name itself (v2, v1a, v1b) is accepted too.
-#   debug: adds config/debug.fragment.
+#   debug: adds config/debug.fragment; ipv6: adds config/ipv6.fragment (IPv6 as ipv6.ko). The kernel
+#   and all its modules come from the same build: do not mix them with those of builds without ipv6.
 # Config: sun8iw19p1smp_defconfig + config/camera.fragment + config/<variant>.fragment
-# (+ debug.fragment), saved to config/<variant>.config. Build tree $WORK/build-<variant>[-debug],
-# results in out/<variant>[-debug]/ (uImage, zImage, Image, System.map, .ko, kernel_<model>);
+# (+ debug.fragment, ipv6.fragment), saved to config/<variant>.config (base builds only).
+# Build tree $WORK/build-<variant>[-debug][-ipv6], results in out/<variant>[-debug][-ipv6]/
+# (uImage, zImage, Image, System.map, .ko, kernel_<model>);
 # out/<variant>/modules/: the stock modules listed in config/<variant>.modules, named as on the camera,
 # plus the Wi-Fi modules built by wifi.sh from public sources (WIFI=no build.sh ... skips them).
 set -eo pipefail
 . "$(dirname "$0")/env.sh"
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 MODEL=${1:-}
 case "$MODEL" in
@@ -33,17 +35,22 @@ case "$STEP" in
     *) usage ;;
 esac
 
-DEBUG=${3:-}
-case "$DEBUG" in
-    ""|debug) ;;
-    *) usage ;;
-esac
+DEBUG=
+IPV6=
+for opt in "${@:3}"; do
+    case "$opt" in
+        debug) DEBUG=debug ;;
+        ipv6)  IPV6=ipv6 ;;
+        *) usage ;;
+    esac
+done
 
-NAME=$VAR${DEBUG:+-$DEBUG}
+NAME=$VAR${DEBUG:+-$DEBUG}${IPV6:+-$IPV6}
 KOUT="$WORK/build-$NAME"
 OUT="$KPROJ/out/$NAME"
 FRAGS="$KPROJ/config/camera.fragment $KPROJ/config/$VAR.fragment"
 [ -z "$DEBUG" ] || FRAGS="$FRAGS $KPROJ/config/debug.fragment"
+[ -z "$IPV6" ] || FRAGS="$FRAGS $KPROJ/config/ipv6.fragment"
 echo "model ${MODEL:-any} -> variant $NAME, build tree $KOUT"
 J=$(nproc)
 # host GCC >= 10: the 4.9 host tools (dtc, kconfig) need -fcommon
@@ -74,7 +81,7 @@ if [ "$STEP" = config ] || [ "$STEP" = all ]; then
             *) grep -qx "$l" "$KOUT/.config" || echo "WARNING: not applied -> $l" ;;
         esac
     done
-    [ -n "$DEBUG" ] || cp "$KOUT/.config" "$KPROJ/config/$VAR.config"
+    [ "$NAME" != "$VAR" ] || cp "$KOUT/.config" "$KPROJ/config/$VAR.config"
 fi
 
 if [ "$STEP" = kernel ] || [ "$STEP" = all ]; then
@@ -82,6 +89,10 @@ if [ "$STEP" = kernel ] || [ "$STEP" = all ]; then
     test -f "$KOUT/arch/arm/boot/zImage"
     mkimage -A arm -O linux -T kernel -C none -a 0x40008000 -e 0x40008000 \
         -n "ARM OpenWrt Linux-4.9.118" -d "$KOUT/arch/arm/boot/zImage" "$KOUT/uImage"
+    # U-Boot installs kernel_<model> only if it fits in the boot partition (mtd1)
+    case "$VAR" in v2) MAX=$((0x1d0000)) ;; v1a) MAX=$((0x240000)) ;; v1b) MAX=$((0x2a0000)) ;; esac
+    SIZE=$(stat -c %s "$KOUT/uImage")
+    [ "$SIZE" -le "$MAX" ] || echo "WARNING: uImage is $SIZE bytes, larger than the boot partition ($MAX): it cannot be installed"
     rm -rf "$OUT"; mkdir -p "$OUT"
     cp "$KOUT/uImage" "$KOUT/arch/arm/boot/zImage" "$KOUT/arch/arm/boot/Image" "$KOUT/System.map" "$OUT/"
     find "$KOUT" -name '*.ko' -exec cp {} "$OUT/" \;

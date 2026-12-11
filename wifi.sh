@@ -43,7 +43,7 @@ fetch() {
 VAR=${1:-}
 case "$VAR" in
     fetch) fetch; exit 0 ;;
-    v2|v1a|v1b|v2-debug|v1a-debug|v1b-debug) ;;
+    v2|v1a|v1b|v2-debug|v1a-debug|v1b-debug|v2-ipv6|v1a-ipv6|v1b-ipv6|v2-debug-ipv6|v1a-debug-ipv6|v1b-debug-ipv6) ;;
     *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 KOUT="$WORK/build-$VAR"

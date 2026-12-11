@@ -1,0 +1,19 @@
+ipv6: exthdrs_core, ip6_checksum and ip6_icmp built into the kernel when IPv6 is a module (as in mainline), else the kernel does not link
+
+diff --git a/net/ipv6/Makefile b/net/ipv6/Makefile
+--- a/net/ipv6/Makefile
++++ b/net/ipv6/Makefile
+@@ -27,6 +27,13 @@
+ 
+ ipv6-objs += $(ipv6-y)
+ 
++# IPv6 as a module: exthdrs_core, ip6_checksum and ip6_icmp are used by built-in code
++# (mcast_snoop), so they stay in the kernel as in mainline
++ifeq ($(CONFIG_IPV6),m)
++ipv6-objs := $(filter-out exthdrs_core.o ip6_checksum.o ip6_icmp.o,$(ipv6-objs))
++obj-y += exthdrs_core.o ip6_checksum.o ip6_icmp.o
++endif
++
+ obj-$(CONFIG_INET6_AH) += ah6.o
+ obj-$(CONFIG_INET6_ESP) += esp6.o
+ obj-$(CONFIG_INET6_IPCOMP) += ipcomp6.o
