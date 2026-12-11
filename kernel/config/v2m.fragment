@@ -1,0 +1,8 @@
+# v2m (r35gb, r37gb): v2 + mac80211 and SHA256 built in, as in the stock kernel of the r35gb, whose
+# Wi-Fi module (ssv6155.ko, stock binary) needs the mac80211 exports. Applied after v2.fragment.
+CONFIG_MAC80211=y
+CONFIG_CRYPTO_SHA256=y
+# selected by the mac80211 ciphers (CCM, GCM): built in instead of a module
+CONFIG_CRYPTO_MANAGER=y
+# SPI NOR ids of the r35gb/r37gb stock kernels (patch 0024)
+CONFIG_MTD_SPI_NOR_YI_V2M_IDS=y

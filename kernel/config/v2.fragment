@@ -1,4 +1,5 @@
 # v2: 8 MB flash
-# stock modules: 8189fs (Wi-Fi), icplus (y21ga Ethernet PHY)
+# stock modules: 8189fs (Wi-Fi), 8188fu (r30gb Wi-Fi), icplus (y21ga Ethernet PHY)
 CONFIG_RTL8189FS=m
+CONFIG_RTL8188FU=m
 CONFIG_ICPLUS_PHY=m

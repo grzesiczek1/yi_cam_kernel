@@ -3,12 +3,17 @@
 # and no AltoBeam driver). Called by build.sh after the kernel step; can be run on its own.
 # Usage: wifi.sh fetch                      unpack download/<name>.tgz, else clone the pinned
 #                                           sources, into $WORK/wifi
-#        wifi.sh <variant>                  build into out/<variant>/modules (fetches if needed)
+#        wifi.sh <variant> [<dir>]          build into <dir> (default out/<variant>/generic/modules;
+#                                           build.sh passes out/<variant>/<model>/modules), fetches if needed
 #   8189fs.ko            (v1a, v2)  jwrdegoede/rtl8189ES_linux v5.7.9 (stock: v5.7.8)
 #   atbm603x_wifi_usb.ko (v2)       openipc/atbm_60xx with firmware_usb.h of this folder: the
 #       firmware of the stock module of the y291ga (Mar 12 2021, the newest: also for the
 #       y211ga, whose stock driver and firmware are older)
 #   8188fu.ko (v1b) is in the kernel tree (patch 0006): nothing to do here.
+#   experimental/ssv6155.ko + ssv6x5x-sw.bin (v2m, not tried on a camera): fack188/ssv6x5x, the
+#       public iComm ssv6x5x driver SMAC 1807 (2018; the stock r35gb module is SMAC 19Q3 of 2021 with
+#       the firmware built in): Allwinner glue, the module parameters of the stock module, firmware
+#       from /home/base/firmware/ssv6155_jixian/ (cfgfirmwarepath= to change it).
 set -eo pipefail
 . "$(dirname "$0")/env.sh"
 
@@ -16,11 +21,15 @@ R8189_URL=https://github.com/jwrdegoede/rtl8189ES_linux
 R8189_REV=13bbdbc750bfaa37ff47dff063edcc857fad0584      # branch rtl8189fs, v5.7.9_35795.20191128
 ATBM_URL=https://github.com/openipc/atbm_60xx
 ATBM_REV=960ef312b5253b2e51902698e50a604a0e170011       # DRIVER_VER 20811
+SSV_URL=https://github.com/fack188/ssv6x5x
+SSV_REV=a3e896fe70bb9425280af46a4d1aa9ef12644168        # iComm SMAC.0000.1807.12, adapted for Linux 4.4
 WSRC="$WORK/wifi"
 R8189="rtl8189fs-jwrdegoede"
 ATBM="atbm_60xx-openipc"
+SSV="ssv6x5x-fack188"
 R8189_SRC="$WSRC/$R8189"
 ATBM_SRC="$WSRC/$ATBM"
+SSV_SRC="$WSRC/$SSV"
 
 fetch_one() {   # <url> <rev> <dir> <archive name>: download/<archive name>.tgz if present, else git
     if [ -f "$DOWNLOAD/$4.tgz" ]; then
@@ -38,16 +47,17 @@ fetch() {
     mkdir -p "$WSRC"
     fetch_one "$R8189_URL" "$R8189_REV" "$R8189_SRC" "$R8189"
     fetch_one "$ATBM_URL" "$ATBM_REV" "$ATBM_SRC" "$ATBM"
+    fetch_one "$SSV_URL" "$SSV_REV" "$SSV_SRC" "$SSV"
 }
 
 VAR=${1:-}
 case "$VAR" in
     fetch) fetch; exit 0 ;;
-    v2|v1a|v1b|v2-debug|v1a-debug|v1b-debug|v2-ipv6|v1a-ipv6|v1b-ipv6|v2-debug-ipv6|v1a-debug-ipv6|v1b-debug-ipv6) ;;
-    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    v2|v2m|v1a|v1b|v2-debug|v2m-debug|v1a-debug|v1b-debug|v2-ipv6|v2m-ipv6|v1a-ipv6|v1b-ipv6|v2-debug-ipv6|v2m-debug-ipv6|v1a-debug-ipv6|v1b-debug-ipv6) ;;
+    *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 KOUT="$WORK/build-$VAR"
-OUT="$KPROJ/out/$VAR/modules"
+OUT="${2:-$KPROJ/out/$VAR/generic/modules}"
 B="$WORK/build-$VAR-wifi"
 test -f "$KOUT/Module.symvers" || { echo "ERROR: build the kernel first ($KOUT)"; exit 1; }
 case "$VAR" in v1b*) exit 0 ;; esac
@@ -60,6 +70,71 @@ kmake() {   # <module dir> <log name> [make args]: external module against the v
         grep -E "error|Error" "$B/$log.log" | head -20; echo "ERROR: $log failed, see $B/$log.log"; exit 1
     fi
 }
+
+# --- iComm ssv6x5x (v2m only), named and configured as the stock ssv6155.ko of the r35gb
+if [ "${VAR%%-*}" = v2m ]; then
+    d="$B/ssv"; rm -rf "$d"; mkdir -p "$d"
+    (cd "$SSV_SRC" && tar cf - --exclude=.git .) | (cd "$d" && tar xf -)
+    # module name ssv6155 (the Makefile takes <name>.cfg and <name>-generic-wlan.c)
+    mv "$d/ssv6x5x.cfg" "$d/ssv6155.cfg"; mv "$d/ssv6x5x-wifi.cfg" "$d/ssv6155-wifi.cfg"
+    # Linux build, one module (no Android wakelocks)
+    sed -i 's/^ccflags-y += -DCONFIG_SSV_SUPPORT_ANDROID$/# &/' "$d/ssv6155.cfg"
+    echo 'ccflags-y += -DCONFIG_SSV_BUILD_AS_ONE_KO' >> "$d/ssv6155.cfg"
+    grep -q '^# ccflags-y += -DCONFIG_SSV_SUPPORT_ANDROID$' "$d/ssv6155.cfg" || { echo "ERROR: ssv6x5x Android option not found"; exit 1; }
+    # task_struct has on_cpu only with SMP
+    sed -i 's/this_task->on_cpu, this_task->pid/task_cpu(this_task), this_task->pid/' "$d/smac/dev.c"
+    # module parameters named as those of the stock module (the r35gb init script passes stacfgpath=)
+    grep -rlE 'tu_stacfgpath|tu_cfgfirmwarepath|tu_ssv_initmac|ssv_rx_nr_recvbuff' "$d" --include=*.c --include=*.h | \
+        xargs sed -i -E 's/\btu_(stacfgpath|cfgfirmwarepath|ssv_initmac)\b/\1/g; s/\bssv_rx_nr_recvbuff\b/ssv_usb_rx_nr_recvbuff/g'
+    # firmware: not built in as in the stock module, read from the folder of the stock configuration
+    sed -i 's@^char \*cfgfirmwarepath = NULL;@char *cfgfirmwarepath = "/home/base/firmware/ssv6155_jixian/";@' "$d/ssvdevice/ssvdevice.c"
+    grep -q 'ssv6155_jixian' "$d/ssvdevice/ssvdevice.c" || { echo "ERROR: ssv6x5x cfgfirmwarepath not found"; exit 1; }
+    # the stock ssv6155-wifi.cfg has keys this driver does not know: keep the message, drop the
+    # WARN_ON (a stack dump for each of them)
+    sed -i '/printk("ERROR Unsupported command: %s", cfg_cmd);/{n;/^ *WARN_ON(1);$/d}' "$d/ssvdevice/ssvdevice.c"
+    grep -A1 'ERROR Unsupported command' "$d/ssvdevice/ssvdevice.c" | grep -q WARN_ON && { echo "ERROR: ssv6x5x WARN_ON not removed"; exit 1; }
+    # Allwinner glue in place of the Rockchip one: as in the stock module, no power control (the
+    # Wi-Fi enable GPIO belongs to cpld_periph), only the device init/exit
+    cat > "$d/ssv6155-generic-wlan.c" <<'GLUE'
+/* Allwinner (Yi r35gb) glue for the iComm ssv6x5x driver, in place of ssv6x5x-generic-wlan.c */
+#include <linux/module.h>
+#include <linux/kernel.h>
+
+extern int tu_ssvdevice_init(void);
+extern void tu_ssvdevice_exit(void);
+
+int initWlan(void)
+{
+    printk(KERN_INFO "ssv6155: init\n");
+    return tu_ssvdevice_init();
+}
+
+void exitWlan(void)
+{
+    tu_ssvdevice_exit();
+}
+
+static int __init generic_wifi_init_module(void)
+{
+    return initWlan();
+}
+
+static void __exit generic_wifi_exit_module(void)
+{
+    exitWlan();
+}
+
+module_init(generic_wifi_init_module);
+module_exit(generic_wifi_exit_module);
+MODULE_LICENSE("Dual BSD/GPL");
+GLUE
+    kmake "$d" ssv6155 KMODULE_NAME=ssv6155 KBUILD_TOP="$d"
+    # in experimental/, so that copying modules/ to the camera keeps the stock ssv6155.ko
+    mkdir -p "$OUT/experimental"
+    cp "$d/ssv6155.ko" "$d/image/ssv6x5x-sw.bin" "$OUT/experimental/"
+    echo "wifi: experimental/ssv6155.ko (iComm ssv6x5x SMAC 1807, EXPERIMENTAL) + ssv6x5x-sw.bin"
+    exit 0
+fi
 
 # --- rtl8189fs: build options of the lindenis rtl8189fs Makefile (the Allwinner settings of the
 # stock 8189fs.ko), minus the features the stock module does not have
