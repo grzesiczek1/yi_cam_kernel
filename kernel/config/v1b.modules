@@ -2,18 +2,19 @@
 # Wi-Fi (8188fu) built in the kernel tree (patch 0006)
 # Not rebuildable (no source): cpld_periph (other version than patch 0013)
 # pid_list built from patch 0011
+# Sensors: gc2053_mipi, sc2232_mipi, sp2305_mipi built under a name per camera (patch 0030), the same code
 8188fu.ko
 evdev.ko
-gc2053_mipi.ko
+gc2053_mipi.ko gc2053_mipi_y501gc.ko y501gc
 regmap-mmio.ko
-sc2232_mipi.ko
+sc2232_mipi.ko sc2232_mipi_y501gc.ko y501gc
 sensor_power.ko
 snd-soc.ko snd-soc-sunxi.ko
 snd-soc-daudio.ko snd-soc-sunxi-daudio.ko
 sound-codec.ko sun8iw19-codec.ko
 sound-sndcodec.ko sun8iw19-sndcodec.ko
 sound-snddaudio.ko sun8iw19-snddaudio.ko
-sp2305_mipi.ko
+sp2305_mipi.ko sp2305_mipi_y501gc.ko y501gc
 videobuf2-core.ko
 videobuf2-dma-contig.ko
 videobuf2-memops.ko

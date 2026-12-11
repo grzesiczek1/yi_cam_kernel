@@ -12,14 +12,15 @@
 # then v2m.fragment) (+ debug.fragment, ipv6.fragment), saved to config/<variant>.config (base builds only).
 # Stock modules: config/<variant>.modules (v2m: v2.modules).
 # Build tree $WORK/build-<variant>[-debug][-ipv6],
-# results in out/<variant>[-debug][-ipv6]/<model>/ (uImage, zImage, Image, System.map, .ko, kernel_<model>;
+# results shared by the models of the variant in out/<variant>[-debug][-ipv6]/ (uImage, zImage, Image,
+# System.map and all the .ko built, with their build names), the model ones in <model>/ (kernel_<model>;
 # <model> is "generic" when only the variant is given); <model>/modules/: the stock modules listed in
 # config/<variant>.modules, named as on the camera, plus the Wi-Fi modules built by wifi.sh from public
 # sources (WIFI=no build.sh ... skips them). Each build replaces only the folder of its model.
 set -eo pipefail
 . "$(dirname "$0")/env.sh"
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 MODEL=${1:-}
 case "$MODEL" in
@@ -126,10 +127,14 @@ if [ "$STEP" = kernel ] || [ "$STEP" = all ]; then
     SIZE=$(stat -c %s "$KOUT/uImage")
     [ "$SIZE" -le "$MAX" ] || echo "WARNING: uImage is $SIZE bytes, larger than the boot partition ($MAX): it cannot be installed"
     rm -rf "$OUT"; mkdir -p "$OUT"
-    cp "$KOUT/uImage" "$KOUT/arch/arm/boot/zImage" "$KOUT/arch/arm/boot/Image" "$KOUT/System.map" "$OUT/"
-    find "$KOUT" -name '*.ko' -exec cp {} "$OUT/" \;
+    # kernel and all the modules built (with their build names) one level up: the same for every
+    # model of the variant
+    VDIR=$(dirname "$OUT")
+    cp "$KOUT/uImage" "$KOUT/arch/arm/boot/zImage" "$KOUT/arch/arm/boot/Image" "$KOUT/System.map" "$VDIR/"
+    rm -f "$VDIR"/*.ko
+    find "$KOUT" -name '*.ko' -exec cp {} "$VDIR/" \;
     # SD update file: U-Boot writes /kernel_<model> from the SD root to mtd1
-    [ -z "$MODEL" ] || cp "$OUT/uImage" "$OUT/kernel_$MODEL"
+    [ -z "$MODEL" ] || cp "$KOUT/uImage" "$OUT/kernel_$MODEL"
     # stock modules with the names used on the camera (config/<variant>.modules: name [built .ko
     # [models]]; a line with models applies only to those models, the first matching line wins)
     mkdir -p "$OUT/modules"
@@ -142,7 +147,7 @@ if [ "$STEP" = kernel ] || [ "$STEP" = all ]; then
     done
     # Wi-Fi modules from public sources (8189fs, atbm603x_wifi_usb): WIFI=no skips them
     [ "${WIFI:-}" = no ] || bash "$(dirname "$0")/wifi.sh" "$NAME" "$OUT/modules"
-    ls -la "$OUT" | grep -e uImage -e System -e kernel_
+    ls -la "$VDIR" "$OUT" | grep -e uImage -e System -e kernel_
     echo "stock modules: $(find "$OUT/modules" -maxdepth 1 -name "*.ko" | wc -l) in $OUT/modules/"
     [ ! -d "$OUT/modules/experimental" ] || echo "experimental, not tried on a camera: $(ls "$OUT/modules/experimental" | tr "\n" " ")"
 fi
