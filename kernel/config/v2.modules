@@ -24,6 +24,7 @@
 # cam_sensor: gc2053_mipi_y291ga (patch 0010) on the y291ga, sp2305_mipi (patches 0006/0007) on the y21ga,
 # sp2305_mipi_y211ga (patch 0014: frame length, black level tables) on the y211ga, gc2053_mipi_h30ga (patch 0016)
 # on the h30ga, the same code as gc2053_mipi_h51ga and gc2053_mipi_h52ga (patch 0020)
+# Patch 0031: sun8i_npu_bsp (/dev/npu, the NPU): for avd, which loads it from yi-hack/lib/npu
 cam_sensor.ko gc2053_mipi_y291ga.ko y291ga
 cam_sensor.ko sp2305_mipi_y21ga.ko y21ga
 cam_sensor.ko sp2305_mipi_y211ga.ko y211ga
@@ -81,3 +82,4 @@ cpld_periph.ko cpld_periph_y213ga.ko y213ga
 cpld_periph.ko cpld_periph_y28ga.ko y28ga
 cpld_periph.ko cpld_periph_y29ga.ko y29ga
 cpld_periph.ko cpld_periph_y623.ko y623
+sun8i_npu_bsp.ko

@@ -1,0 +1,483 @@
+sun8i_npu_bsp: /dev/npu for the V831 NPU (NNA, NVDLA nv_small), used by avd for the AI detection
+
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index a436f58..1d9ff53 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -94,3 +94,4 @@ $(obj)/lkdtm_rodata_objcopy.o: $(obj)/lkdtm_rodata.o FORCE
+ obj-$(CONFIG_SUNXI_RFKILL)      += sunxi-rf/
+ obj-y				+= leds/
+ obj-m				+= pid_list.o
++obj-m				+= sun8i_npu_bsp.o
+diff --git a/drivers/misc/sun8i-npu.h b/drivers/misc/sun8i-npu.h
+new file mode 100644
+index 0000000..d36bb97
+--- /dev/null
++++ b/drivers/misc/sun8i-npu.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * /dev/npu: Allwinner V831 NPU (NVDLA nv_small based), minimal uAPI.
++ *
++ * mmap offset 0, length NPU_REG_SIZE: the register window (uncached).
++ * ALLOC returns a physically contiguous buffer: its bus address (what the
++ * NPU is programmed with) and an mmap offset for CPU access.
++ */
++#ifndef _UAPI_LINUX_SUN8I_NPU_H
++#define _UAPI_LINUX_SUN8I_NPU_H
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define NPU_REG_SIZE	0x20000
++
++struct npu_alloc {
++	__u32 size;		/* in: bytes */
++	__u32 handle;		/* out */
++	__u64 dma_addr;		/* out: address for the NPU */
++	__u64 mmap_offset;	/* out: offset for mmap() on /dev/npu */
++};
++
++struct npu_wait {
++	__u32 mask;		/* in: status bits (GLB 0x100c) that must all be set */
++	__u32 timeout_ms;	/* in */
++	__u32 status;		/* out: status register when done (or at timeout) */
++	__u32 elapsed_us;	/* out */
++};
++
++#define NPU_IOC_ALLOC	_IOWR('N', 0, struct npu_alloc)
++#define NPU_IOC_FREE	_IOW('N', 1, __u32)		/* handle */
++#define NPU_IOC_RESET	_IO('N', 2)			/* pulse both resets */
++#define NPU_IOC_SET_RATE _IOW('N', 3, __u32)		/* Hz */
++#define NPU_IOC_GET_RATE _IOR('N', 4, __u32)
++#define NPU_IOC_WAIT	_IOWR('N', 5, struct npu_wait)	/* poll status, then clear it */
++
++#endif
+diff --git a/drivers/misc/sun8i_npu_bsp.c b/drivers/misc/sun8i_npu_bsp.c
+new file mode 100644
+index 0000000..8a93c42
+--- /dev/null
++++ b/drivers/misc/sun8i_npu_bsp.c
+@@ -0,0 +1,423 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /dev/npu for the Allwinner V831 NPU ("NNA", NVDLA nv_small) on the 4.9 BSP kernel.
++ *
++ * Port of drivers/misc/sun8i-npu/sun8i_npu.c of k0tletki/y623-mainline (mainline
++ * 7.3, GPL-2.0), same uAPI (sun8i-npu.h), for a test of its userspace runtime:
++ * - binds to the BSP node "allwinner,sunxi-nna" (nna@02400000), which has no driver;
++ * - clocks of the BSP CCU driver: "nna" (module gate, bus gate and bus reset,
++ *   NNA_CFG 0x6e0 / NNA_GATE 0x6ec) and "nna_rst" (module reset, bit 30 of 0x6e0,
++ *   modelled as a gate: enabled = out of reset);
++ * - the NPU master goes through the BSP IOMMU (an unmapped physical address gives
++ *   "AI invalid address"), so the buffers are allocated with the nna device, in its
++ *   IOMMU group, and the NPU gets their IOVA; iommu=0 uses a separate device
++ *   without IOMMU (physical addresses), for an IOMMU in bypass.
++ * Completion is polled on the GLB interrupt status register, as in the original.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/ktime.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#include "sun8i-npu.h"
++
++#define NPU_GLB_INTR_STATUS	0x100c
++#define NPU_MAX_BUFS		1024	/* one table buffer per step + weights: YOLOX-Tiny ~280 */
++#define NPU_BUF_SHIFT		20	/* mmap offset = handle << 20 */
++
++static unsigned int rate = 400000000;
++module_param(rate, uint, 0444);
++MODULE_PARM_DESC(rate, "NPU clock in Hz (50-800 MHz)");
++
++static bool iommu = true;
++module_param(iommu, bool, 0444);
++MODULE_PARM_DESC(iommu, "buffers through the IOMMU (nna device), else physical");
++
++/*
++ * The BSP IOMMU driver has no bypass bit for the AI master (its sun8iw19 table
++ * gives bits 2-3 to VE), but the fault status names AI as bit 2 ("id:0x4"), as
++ * the master order DE, EISE, AI, VE, CSI, ISP suggests. ai_bypass sets that bit,
++ * so the NPU uses physical addresses as on mainline (where the IOMMU is off).
++ */
++#define SUNXI_IOMMU_BYPASS	0x030f0030
++#define SUNXI_IOMMU_AI_BIT	BIT(2)
++static bool ai_bypass;
++module_param(ai_bypass, bool, 0444);
++MODULE_PARM_DESC(ai_bypass, "set the AI bypass bit of the IOMMU (use with iommu=0)");
++
++static void npu_ai_bypass(struct device *dev, bool on)
++{
++	void __iomem *r = ioremap(SUNXI_IOMMU_BYPASS, 4);
++	u32 v;
++
++	if (!r)
++		return;
++	v = readl(r);
++	writel(on ? v | SUNXI_IOMMU_AI_BIT : v & ~SUNXI_IOMMU_AI_BIT, r);
++	dev_info(dev, "IOMMU bypass %08x -> %08x\n", v, readl(r));
++	iounmap(r);
++}
++
++static bool verbose;
++module_param(verbose, bool, 0644);
++MODULE_PARM_DESC(verbose, "log allocations and waits");
++
++struct npu_buf {
++	void *vaddr;
++	dma_addr_t dma;
++	size_t size;
++	struct file *owner;
++};
++
++struct npu_dev {
++	struct device *dev;		/* the BSP nna node */
++	struct device *dma_dev;		/* buffers: dev (IOMMU) or dma_pdev */
++	struct platform_device *dma_pdev;
++	struct miscdevice misc;
++	void __iomem *base;
++	phys_addr_t phys;
++	struct clk *mod, *rst;
++	void __iomem *bus_gate;		/* CCU NNA_GATE (0x030016ec) */
++	struct mutex lock;
++	struct npu_buf bufs[NPU_MAX_BUFS + 1];	/* index = handle, 0 unused */
++	bool open;
++};
++
++static struct npu_dev *to_npu(struct file *f)
++{
++	return container_of(f->private_data, struct npu_dev, misc);
++}
++
++/* module reset only: the bus reset goes with the "nna" gate */
++/*
++ * Reset (0xf7fc8 commands 0x103/0x105): a pulse of the bus reset and gate in
++ * NNA_GATE (0 then 0x10001); the module reset (NNA_CFG bit 30) stays deasserted.
++ * The bus reset clears the whole register file, including the ping-pong group
++ * pointers that the runtime assumes back at group 0; busreset=0 pulses the
++ * module reset instead (the first port, froze after ~7 ops).
++ */
++static bool busreset = true;
++module_param(busreset, bool, 0644);
++MODULE_PARM_DESC(busreset, "reset = bus reset pulse, else module reset");
++
++static void npu_reset_pulse(struct npu_dev *n)
++{
++	if (busreset && n->bus_gate) {
++		u32 before = readl(n->base + 0x4004);
++
++		writel(0, n->bus_gate);
++		writel(0x10001, n->bus_gate);
++		if (verbose)
++			dev_info(n->dev, "bus reset, 0x4004 %08x -> %08x\n", before,
++				 readl(n->base + 0x4004));
++		return;
++	}
++	clk_disable(n->rst);
++	udelay(1);
++	clk_enable(n->rst);
++	udelay(1);
++}
++
++static void npu_free_buf(struct npu_dev *n, unsigned int h)
++{
++	struct npu_buf *b = &n->bufs[h];
++
++	if (!b->vaddr)
++		return;
++	dma_free_coherent(n->dma_dev, b->size, b->vaddr, b->dma);
++	memset(b, 0, sizeof(*b));
++}
++
++static long npu_alloc(struct npu_dev *n, struct file *f, void __user *arg)
++{
++	struct npu_alloc a;
++	unsigned int h;
++
++	if (copy_from_user(&a, arg, sizeof(a)))
++		return -EFAULT;
++	if (!a.size || a.size > SZ_16M)
++		return -EINVAL;
++	for (h = 1; h <= NPU_MAX_BUFS && n->bufs[h].vaddr; h++)
++		;
++	if (h > NPU_MAX_BUFS)
++		return -ENOSPC;
++	n->bufs[h].size = PAGE_ALIGN(a.size);
++	n->bufs[h].vaddr = dma_alloc_coherent(n->dma_dev, n->bufs[h].size, &n->bufs[h].dma,
++					      GFP_KERNEL);
++	if (!n->bufs[h].vaddr) {
++		n->bufs[h].size = 0;
++		return -ENOMEM;
++	}
++	n->bufs[h].owner = f;
++	if (verbose)
++		dev_info(n->dev, "buf %u: %zu bytes at %pad\n", h, n->bufs[h].size, &n->bufs[h].dma);
++	a.handle = h;
++	a.dma_addr = n->bufs[h].dma;
++	a.mmap_offset = (u64)h << NPU_BUF_SHIFT;
++	if (copy_to_user(arg, &a, sizeof(a))) {
++		npu_free_buf(n, h);
++		return -EFAULT;
++	}
++	return 0;
++}
++
++static long npu_wait(struct npu_dev *n, void __user *arg)
++{
++	struct npu_wait w;
++	ktime_t t0 = ktime_get();
++	u32 st;
++	int ret;
++
++	if (copy_from_user(&w, arg, sizeof(w)))
++		return -EFAULT;
++	if (!w.mask || w.timeout_ms > 10000)
++		return -EINVAL;
++	ret = readl_poll_timeout(n->base + NPU_GLB_INTR_STATUS, st,
++				 (st & w.mask) == w.mask, 20, w.timeout_ms * 1000);
++	w.status = st;
++	w.elapsed_us = ktime_us_delta(ktime_get(), t0);
++	if (verbose)
++		dev_info(n->dev, "wait %08x: status %08x after %u us, ret %d\n", w.mask, st,
++			 w.elapsed_us, ret);
++	writel(0xffffffff, n->base + NPU_GLB_INTR_STATUS);
++	if (copy_to_user(arg, &w, sizeof(w)))
++		return -EFAULT;
++	return ret;
++}
++
++static long npu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	struct npu_dev *n = to_npu(f);
++	void __user *p = (void __user *)arg;
++	long ret = 0;
++	u32 v;
++
++	mutex_lock(&n->lock);
++	switch (cmd) {
++	case NPU_IOC_ALLOC:
++		ret = npu_alloc(n, f, p);
++		break;
++	case NPU_IOC_FREE:
++		if (get_user(v, (u32 __user *)p))
++			ret = -EFAULT;
++		else if (!v || v > NPU_MAX_BUFS || n->bufs[v].owner != f)
++			ret = -EINVAL;
++		else
++			npu_free_buf(n, v);
++		break;
++	case NPU_IOC_RESET:
++		npu_reset_pulse(n);
++		break;
++	case NPU_IOC_SET_RATE:
++		if (get_user(v, (u32 __user *)p))
++			ret = -EFAULT;
++		else if (v < 50000000 || v > 800000000)
++			ret = -EINVAL;
++		else
++			ret = clk_set_rate(n->mod, v);
++		break;
++	case NPU_IOC_GET_RATE:
++		ret = put_user((u32)clk_get_rate(n->mod), (u32 __user *)p);
++		break;
++	case NPU_IOC_WAIT:
++		ret = npu_wait(n, p);
++		break;
++	default:
++		ret = -ENOTTY;
++	}
++	mutex_unlock(&n->lock);
++	return ret;
++}
++
++static int npu_mmap(struct file *f, struct vm_area_struct *vma)
++{
++	struct npu_dev *n = to_npu(f);
++	unsigned long len = vma->vm_end - vma->vm_start;
++	unsigned long h = vma->vm_pgoff >> (NPU_BUF_SHIFT - PAGE_SHIFT);
++	int ret;
++
++	if (vma->vm_pgoff == 0) {
++		if (len > NPU_REG_SIZE)
++			return -EINVAL;
++		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++		vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
++		return io_remap_pfn_range(vma, vma->vm_start, n->phys >> PAGE_SHIFT, len,
++					  vma->vm_page_prot);
++	}
++	if (vma->vm_pgoff & ((1UL << (NPU_BUF_SHIFT - PAGE_SHIFT)) - 1))
++		return -EINVAL;
++	mutex_lock(&n->lock);
++	if (!h || h > NPU_MAX_BUFS || !n->bufs[h].vaddr || n->bufs[h].owner != f ||
++	    len > n->bufs[h].size) {
++		mutex_unlock(&n->lock);
++		return -EINVAL;
++	}
++	vma->vm_pgoff = 0;
++	ret = dma_mmap_coherent(n->dma_dev, vma, n->bufs[h].vaddr, n->bufs[h].dma, len);
++	mutex_unlock(&n->lock);
++	return ret;
++}
++
++static int npu_open(struct inode *inode, struct file *f)
++{
++	struct npu_dev *n = to_npu(f);
++	int ret = 0;
++
++	mutex_lock(&n->lock);
++	if (n->open)
++		ret = -EBUSY;
++	else
++		n->open = true;
++	mutex_unlock(&n->lock);
++	return ret;
++}
++
++static int npu_release(struct inode *inode, struct file *f)
++{
++	struct npu_dev *n = to_npu(f);
++	unsigned int h;
++
++	mutex_lock(&n->lock);
++	/*
++	 * No reset pulse here: with the NPU in reset, the IOMMU unmap of its buffers
++	 * (TLB invalidation for the AI master) froze the V831 (.187, 12/12).
++	 */
++	for (h = 1; h <= NPU_MAX_BUFS; h++)
++		if (n->bufs[h].owner == f)
++			npu_free_buf(n, h);
++	n->open = false;
++	mutex_unlock(&n->lock);
++	return 0;
++}
++
++static const struct file_operations npu_fops = {
++	.owner = THIS_MODULE,
++	.open = npu_open,
++	.release = npu_release,
++	.unlocked_ioctl = npu_ioctl,
++	.mmap = npu_mmap,
++	.llseek = noop_llseek,
++};
++
++static int npu_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct npu_dev *n;
++	int ret;
++
++	n = devm_kzalloc(dev, sizeof(*n), GFP_KERNEL);
++	if (!n)
++		return -ENOMEM;
++	n->dev = dev;
++	mutex_init(&n->lock);
++	platform_set_drvdata(pdev, n);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	n->base = devm_ioremap_resource(dev, res);
++	if (IS_ERR(n->base))
++		return PTR_ERR(n->base);
++	n->phys = res->start;
++	n->bus_gate = devm_ioremap(dev, 0x030016ec, 4);
++	n->mod = of_clk_get(dev->of_node, 0);
++	n->rst = of_clk_get(dev->of_node, 1);
++	if (IS_ERR(n->mod) || IS_ERR(n->rst)) {
++		dev_err(dev, "clocks missing\n");
++		return -ENODEV;
++	}
++
++	if (iommu) {
++		n->dma_dev = dev;
++		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++		if (ret)
++			return ret;
++	} else {
++		/* a device of our own, without IOMMU, 32-bit DMA */
++		n->dma_pdev = platform_device_register_simple("sun8i-npu-dma", -1, NULL, 0);
++		if (IS_ERR(n->dma_pdev))
++			return PTR_ERR(n->dma_pdev);
++		n->dma_dev = &n->dma_pdev->dev;
++		n->dma_dev->coherent_dma_mask = DMA_BIT_MASK(32);
++		n->dma_dev->dma_mask = &n->dma_dev->coherent_dma_mask;
++	}
++
++	ret = clk_set_rate(n->mod, rate);
++	if (ret)
++		dev_warn(dev, "set rate %u: %d\n", rate, ret);
++	if (clk_get_rate(n->mod) > 800000000) {
++		dev_err(dev, "npu clock %lu Hz too fast\n", clk_get_rate(n->mod));
++		ret = -EINVAL;
++		goto err_pdev;
++	}
++	ret = clk_prepare_enable(n->mod);
++	if (ret)
++		goto err_pdev;
++	ret = clk_prepare_enable(n->rst);
++	if (ret)
++		goto err_mod;
++	npu_reset_pulse(n);
++
++	n->misc.minor = MISC_DYNAMIC_MINOR;
++	n->misc.name = "npu";
++	n->misc.fops = &npu_fops;
++	n->misc.parent = dev;
++	ret = misc_register(&n->misc);
++	if (ret)
++		goto err_rst;
++	if (ai_bypass)
++		npu_ai_bypass(dev, true);
++	dev_info(dev, "NPU at %pa, %lu Hz, hw version %08x, buffers %s\n", &n->phys,
++		 clk_get_rate(n->mod), readl(n->base + 0x1000), iommu ? "IOMMU" : "physical");
++	return 0;
++
++err_rst:
++	clk_disable_unprepare(n->rst);
++err_mod:
++	clk_disable_unprepare(n->mod);
++err_pdev:
++	if (n->dma_pdev)
++		platform_device_unregister(n->dma_pdev);
++	return ret;
++}
++
++static int npu_remove(struct platform_device *pdev)
++{
++	struct npu_dev *n = platform_get_drvdata(pdev);
++
++	misc_deregister(&n->misc);
++	if (ai_bypass)
++		npu_ai_bypass(&pdev->dev, false);
++	clk_disable_unprepare(n->rst);
++	clk_disable_unprepare(n->mod);
++	clk_put(n->rst);
++	clk_put(n->mod);
++	if (n->dma_pdev)
++		platform_device_unregister(n->dma_pdev);
++	return 0;
++}
++
++static const struct of_device_id npu_of[] = {
++	{ .compatible = "allwinner,sunxi-nna" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, npu_of);
++
++static struct platform_driver npu_driver = {
++	.probe = npu_probe,
++	.remove = npu_remove,
++	.driver = { .name = "sun8i-npu-bsp", .of_match_table = npu_of },
++};
++module_platform_driver(npu_driver);
++
++MODULE_DESCRIPTION("Allwinner V831 NPU (NVDLA nv_small) minimal driver, 4.9 BSP port");
++MODULE_LICENSE("GPL");
